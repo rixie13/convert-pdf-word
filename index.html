@@ -1,0 +1,385 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Конвертер PDF ↔ Word</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js"></script>
+<script src="https://unpkg.com/docx@8.5.0/build/index.umd.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/mammoth/1.6.0/mammoth.browser.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/html2pdf.js/0.10.1/html2pdf.bundle.min.js"></script>
+<style>
+  body { font-family: system-ui, sans-serif; background:#f4f6fb; display:flex; justify-content:center; padding:24px; }
+  .card { background:#fff; max-width:640px; width:100%; border-radius:16px; padding:28px; box-shadow:0 4px 24px rgba(0,0,0,.08); }
+  h1 { font-size:20px; margin-top:0; }
+  .drop { border:2px dashed #b8c4e0; border-radius:12px; padding:32px; text-align:center; color:#5a6b8c; cursor:pointer; transition:.2s; }
+  .drop.over { border-color:#4f6ef7; background:#eef2ff; }
+  .btns { display:flex; gap:10px; margin-top:16px; flex-wrap:wrap; }
+  button { flex:1; padding:12px; border:0; border-radius:10px; font-size:15px; cursor:pointer; color:#fff; }
+  #toWord { background:#c0392b; }
+  #toPdf  { background:#2b579a; }
+  #toPdfPrint { background:#5a6b8c; flex:0 0 100%; }
+  button:disabled { opacity:.5; cursor:not-allowed; }
+  #bar { height:8px; background:#e6e9f2; border-radius:6px; margin-top:18px; overflow:hidden; display:none; }
+  #fill { height:100%; width:0; background:#4f6ef7; transition:width .2s; }
+  #status { margin-top:10px; font-size:14px; color:#444; min-height:20px; }
+</style>
+</head>
+<body>
+<div class="card">
+  <h1>Конвертер PDF ↔ Word</h1>
+  <p style="color:#666;font-size:14px;margin-top:-6px">Обработка идёт прямо в браузере — файлы никуда не отправляются.</p>
+  <div class="drop" id="drop">Выберите файл или перетащите сюда<br><small>PDF или DOCX</small></div>
+  <input type="file" id="file" accept=".pdf,.docx" hidden>
+  <div class="btns">
+    <button id="toWord" disabled>→ Word (.docx)</button>
+    <button id="toPdf" disabled>→ PDF (.pdf)</button>
+    <button id="toPdfPrint" disabled>→ PDF с текстовым слоем (через печать)</button>
+  </div>
+  <div id="bar"><div id="fill"></div></div>
+  <div id="status"></div>
+</div>
+
+<script>
+pdfjsLib.GlobalWorkerOptions.workerSrc =
+  'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
+
+const drop = document.getElementById('drop');
+const fileInput = document.getElementById('file');
+const btnW = document.getElementById('toWord');
+const btnP = document.getElementById('toPdf');
+const btnPrint = document.getElementById('toPdfPrint');
+const bar = document.getElementById('bar');
+const fill = document.getElementById('fill');
+const statusEl = document.getElementById('status');
+let file = null;
+
+drop.onclick = () => fileInput.click();
+drop.ondragover = e => { e.preventDefault(); drop.classList.add('over'); };
+drop.ondragleave = () => drop.classList.remove('over');
+drop.ondrop = e => { e.preventDefault(); drop.classList.remove('over'); setFile(e.dataTransfer.files[0]); };
+fileInput.onchange = () => setFile(fileInput.files[0]);
+
+function setFile(f) {
+  if (!f) return;
+  const ext = f.name.split('.').pop().toLowerCase();
+  if (ext !== 'pdf' && ext !== 'docx') { alert('Нужен файл PDF или DOCX'); return; }
+  file = f;
+  btnW.disabled = btnP.disabled = btnPrint.disabled = false;
+  statusEl.textContent = 'Выбран: ' + f.name + ' (' + (f.size / 1048576).toFixed(1) + ' МБ)';
+}
+
+function progress(p, text) {
+  bar.style.display = 'block';
+  fill.style.width = Math.round(p * 100) + '%';
+  statusEl.textContent = text;
+}
+
+function lockAll(v) { btnW.disabled = btnP.disabled = btnPrint.disabled = v; }
+
+// Скачивание файла без внешних библиотек
+function downloadBlob(blob, filename) {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 5000);
+}
+
+/* ---------- PDF → DOCX ---------- */
+
+// Группируем текстовые фрагменты в строки с сохранением координат
+function groupLines(items) {
+  const rows = new Map();
+  for (const it of items) {
+    if (!it.str || !it.str.trim()) continue;
+    const y = Math.round(it.transform[5] / 4) * 4;
+    if (!rows.has(y)) rows.set(y, []);
+    rows.get(y).push(it);
+  }
+  return [...rows.keys()].sort((a, b) => b - a).map(y => {
+    const arr = rows.get(y).sort((a, b) => a.transform[4] - b.transform[4]);
+    let text = '', big = false;
+    for (const it of arr) {
+      const s = it.str.trim();
+      if (!s) continue;
+      if (it.transform[0] > 16) big = true;
+      if (text && !text.endsWith(' ') && !text.endsWith('-')) text += ' ';
+      text += s;
+    }
+    return { big, text: text.trim(), items: arr.filter(it => it.str && it.str.trim()) };
+  }).filter(l => l.text);
+}
+
+// Разрезаем строку на колонки по большим горизонтальным зазорам
+function splitSegments(items) {
+  const GAP = 14; // зазор в пунктах, считаем границей колонки
+  const segs = [];
+  let cur = null;
+  for (const it of items) {
+    const x = it.transform[4];
+    const w = it.width || it.str.trim().length * 4;
+    if (cur && x - cur.right > GAP) { segs.push(cur); cur = null; }
+    if (!cur) cur = { x: x, right: x + w, text: it.str };
+    else {
+      const s = it.str;
+      if (cur.text && !cur.text.endsWith(' ') && !s.startsWith(' ')) cur.text += ' ';
+      cur.text += s;
+      cur.right = Math.max(cur.right, x + w);
+    }
+  }
+  if (cur) segs.push(cur);
+  return segs;
+}
+
+// Склеиваем близкие x-координаты в «якоря» колонок
+function clusterAnchors(xs, tol) {
+  xs.sort((a, b) => a - b);
+  const out = [];
+  for (const x of xs) {
+    if (out.length && x - out[out.length - 1] <= tol) continue;
+    out.push(x);
+  }
+  return out;
+}
+
+// Строим блоки: абзацы и таблицы
+function buildBlocks(lines) {
+  const segLines = lines.map(l => ({ line: l, segs: splitSegments(l.items) }));
+  const xs = [];
+  for (const sl of segLines) if (sl.segs.length >= 2) for (const s of sl.segs) xs.push(s.x);
+  const anchors = clusterAnchors(xs, 12);
+
+  const blocks = [];
+  let tableRows = null;
+  const endTable = () => {
+    if (tableRows && tableRows.length >= 2) blocks.push({ type: 'table', rows: tableRows });
+    tableRows = null;
+  };
+
+  for (const sl of segLines) {
+    let placed = false;
+    if (anchors.length >= 2 && sl.segs.length >= 2) {
+      const cells = new Map();
+      for (const s of sl.segs) {
+        let best = -1, bd = Infinity;
+        anchors.forEach((a, i) => { const d = Math.abs(s.x - a); if (d < bd) { bd = d; best = i; } });
+        if (bd <= 14) {
+          if (cells.has(best)) cells.set(best, cells.get(best) + ' ' + s.text);
+          else cells.set(best, s.text);
+          placed = true;
+        }
+      }
+      if (placed && cells.size >= 2) {
+        if (!tableRows) tableRows = [];
+        tableRows.push({ big: sl.line.big, cells: cells });
+        continue;
+      }
+    }
+    endTable();
+    blocks.push({ type: 'p', text: sl.line.text, big: sl.line.big });
+  }
+  endTable();
+  return blocks;
+}
+
+// Конвертируем извлечённый из PDF объект-картинку в JPEG
+async function imageObjToJpeg(obj) {
+  try {
+    if (!obj || !obj.width || !obj.height) return null;
+    const w = obj.width, h = obj.height;
+    if (w < 16 || h < 16) return null; // мусорные мелкие битмапы пропускаем
+    const scale = Math.min(1, 1600 / Math.max(w, h)); // ограничиваем гигантские картинки
+    const c = document.createElement('canvas');
+    c.width = Math.round(w * scale);
+    c.height = Math.round(h * scale);
+    const ctx = c.getContext('2d');
+    const src = obj.bitmap || obj;
+    if (src instanceof ImageBitmap) {
+      ctx.drawImage(src, 0, 0, c.width, c.height);
+    } else if (obj.data) {
+      let imageData = null;
+      if (obj.kind === 3) { // RGBA
+        imageData = new ImageData(new Uint8ClampedArray(obj.data), w, h);
+      } else if (obj.kind === 2) { // RGB -> RGBA
+        const rgba = new Uint8ClampedArray(w * h * 4);
+        for (let i = 0, j = 0; j < rgba.length; i += 3, j += 4) {
+          rgba[j] = obj.data[i]; rgba[j + 1] = obj.data[i + 1];
+          rgba[j + 2] = obj.data[i + 2]; rgba[j + 3] = 255;
+        }
+        imageData = new ImageData(rgba, w, h);
+      } else if (obj.kind === 1) { // 1-битный ч/б
+        const rgba = new Uint8ClampedArray(w * h * 4);
+        const rowBytes = (w + 7) >> 3;
+        for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+          const bit = (obj.data[y * rowBytes + (x >> 3)] >> (7 - (x & 7))) & 1;
+          const v = bit ? 255 : 0;
+          const j = (y * w + x) * 4;
+          rgba[j] = rgba[j + 1] = rgba[j + 2] = v; rgba[j + 3] = 255;
+        }
+        imageData = new ImageData(rgba, w, h);
+      } else return null;
+      const tmp = document.createElement('canvas');
+      tmp.width = w; tmp.height = h;
+      tmp.getContext('2d').putImageData(imageData, 0, 0);
+      ctx.drawImage(tmp, 0, 0, c.width, c.height);
+    } else return null;
+    const blob = await new Promise(r => c.toBlob(r, 'image/jpeg', 0.85));
+    if (!blob) return null;
+    return { data: await blob.arrayBuffer(), width: w, height: h };
+  } catch (e) { return null; }
+}
+
+// Извлекаем все картинки со страницы
+async function extractPageImages(page) {
+  const out = [];
+  let ops;
+  try { ops = await page.getOperatorList(); } catch (e) { return out; }
+  for (let i = 0; i < ops.fnArray.length; i++) {
+    const fn = ops.fnArray[i];
+    let obj = null;
+    if (fn === pdfjsLib.OPS.paintImageXObject || fn === pdfjsLib.OPS.paintJpegXObject) {
+      const key = ops.argsArray[i][0];
+      obj = await new Promise((res) => {
+        try { page.objs.get(key, res); } catch (e) {
+          try { page.commonObjs.get(key, res); } catch (e2) { res(null); }
+        }
+      });
+    } else if (fn === pdfjsLib.OPS.paintInlineImageXObject) {
+      obj = ops.argsArray[i][0];
+    } else continue;
+    const info = await imageObjToJpeg(obj);
+    if (info) out.push(info);
+  }
+  return out;
+}
+
+async function pdfToWord() {
+  try {
+    lockAll(true);
+    progress(0, 'Читаем PDF…');
+    const buf = await file.arrayBuffer();
+    const pdf = await pdfjsLib.getDocument({ data: buf }).promise;
+    const total = pdf.numPages;
+    const children = [];
+    const seenImages = new Set(); // чтобы один и тот же логотип не вставлять сто раз
+    let imgCount = 0;
+    const MAX_IMAGES = 300; // страховка от переполнения памяти
+
+    for (let p = 1; p <= total; p++) {
+      progress(p / total, 'Страница ' + p + ' из ' + total + '…');
+      const page = await pdf.getPage(p);
+      const tc = await page.getTextContent();
+      if (children.length) children.push(new docx.Paragraph({ children: [new docx.PageBreak()] }));
+
+      for (const b of buildBlocks(groupLines(tc.items))) {
+        if (b.type === 'p') {
+          children.push(new docx.Paragraph({
+            children: [new docx.TextRun({ text: b.text, size: b.big ? 28 : 22, bold: b.big })]
+          }));
+        } else {
+          const nCols = Math.max(...b.rows.flatMap(r => [...r.cells.keys()])) + 1;
+          const bd = { style: docx.BorderStyle.SINGLE, size: 1, color: 'AAAAAA' };
+          children.push(new docx.Table({
+            width: { size: 100, type: docx.WidthType.PERCENTAGE },
+            borders: { top: bd, bottom: bd, left: bd, right: bd, insideHorizontal: bd, insideVertical: bd },
+            rows: b.rows.map(r => new docx.TableRow({
+              children: Array.from({ length: nCols }, (_, i) => new docx.TableCell({
+                children: [new docx.Paragraph({
+                  children: [new docx.TextRun({ text: r.cells.get(i) || '', size: 20, bold: r.big })]
+                })]
+              }))
+            }))
+          }));
+          children.push(new docx.Paragraph({})); // Word требует абзац после таблицы
+        }
+      }
+
+      // Картинки страницы
+      if (imgCount < MAX_IMAGES) {
+        const images = await extractPageImages(page);
+        for (const info of images) {
+          const sig = info.width + 'x' + info.height + ':' + info.data.byteLength;
+          if (seenImages.has(sig)) continue;
+          seenImages.add(sig);
+          if (imgCount >= MAX_IMAGES) break;
+          imgCount++;
+          const scale = Math.min(1, 600 / info.width);
+          children.push(new docx.Paragraph({
+            alignment: docx.AlignmentType.CENTER,
+            children: [new docx.ImageRun({
+              data: info.data,
+              transformation: { width: Math.round(info.width * scale), height: Math.round(info.height * scale) }
+            })]
+          }));
+        }
+      }
+    }
+
+    progress(0.95, 'Собираем DOCX…');
+    const doc = new docx.Document({ sections: [{ children: children }] });
+    const blob = await docx.Packer.toBlob(doc);
+    downloadBlob(blob, file.name.replace(/\.pdf$/i, '') + '.docx');
+    progress(1, 'Готово ✔' + (imgCount ? ' Картинок: ' + imgCount + '.' : ' Картинок не найдено.'));
+  } catch (e) {
+    statusEl.textContent = 'Ошибка: ' + e.message;
+  } finally { lockAll(false); }
+}
+
+/* ---------- DOCX → PDF ---------- */
+
+async function wordToPdf() {
+  try {
+    lockAll(true);
+    progress(0.2, 'Читаем DOCX…');
+    const buf = await file.arrayBuffer();
+    const { value: html } = await mammoth.convertToHtml({ arrayBuffer: buf });
+    const box = document.createElement('div');
+    box.style.cssText = 'width:180mm;font-family:Georgia,serif;font-size:12pt;line-height:1.5;color:#111;';
+    box.innerHTML = html; // mammoth сам встраивает картинки как data-URI
+    progress(0.5, 'Готовим PDF…');
+    await html2pdf().set({
+      margin: [15, 15, 15, 15],
+      filename: file.name.replace(/\.docx$/i, '') + '.pdf',
+      image: { type: 'jpeg', quality: 0.95 },
+      html2canvas: { scale: 2, useCORS: true },
+      jsPDF: { unit: 'mm', format: 'a4', orientation: 'portrait' },
+      pagebreak: { mode: ['css', 'legacy'] }
+    }).from(box).save();
+    progress(1, 'Готово ✔');
+  } catch (e) {
+    statusEl.textContent = 'Ошибка: ' + e.message;
+  } finally { lockAll(false); }
+}
+
+async function wordToPdfPrint() {
+  try {
+    lockAll(true);
+    progress(0.5, 'Читаем DOCX…');
+    const buf = await file.arrayBuffer();
+    const { value: html } = await mammoth.convertToHtml({ arrayBuffer: buf });
+    const w = window.open('', '_blank');
+    w.document.write(
+      '<html><head><title>' + file.name.replace(/\.docx$/i, '') + '</title>' +
+      '<style>body{font-family:Georgia,serif;font-size:12pt;line-height:1.5;margin:2cm}' +
+      'img{max-width:100%}table{border-collapse:collapse}td,th{border:1px solid #999;padding:4px}' +
+      '@media print{.noprint{display:none}}</style></head><body>' + html +
+      '<script>setTimeout(function(){window.print()},400)<\/script></body></html>'
+    );
+    w.document.close();
+    progress(1, 'Откроется окно печати — выберите «Сохранить как PDF» ✔');
+  } catch (e) {
+    statusEl.textContent = 'Ошибка: ' + e.message;
+  } finally { lockAll(false); }
+}
+
+btnW.onclick = pdfToWord;
+btnP.onclick = wordToPdf;
+btnPrint.onclick = wordToPdfPrint;
+</script>
+</body>
+</html>
